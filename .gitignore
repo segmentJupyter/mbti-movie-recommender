@@ -26,3 +26,5 @@ env/
 ml-latest/ratings.csv
 
 MBTI 500.csv
+
+ml-latest/tags.csv
