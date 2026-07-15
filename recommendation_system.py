@@ -1,14 +1,11 @@
 #!/usr/bin/env python
 # coding: utf-8
 
-# In[1]:
-
-
 # ============================================================
 # MBTI-Powered Movie Recommendation System
 # recommendation_system.py  —  core module
 # ============================================================
-# Dataset layout expected:
+# Dataset layout expected (relative to this file):
 #   ./ml-latest/movies.csv
 #   ./ml-latest/ratings.csv
 #   ./ml-latest/tags.csv
@@ -31,27 +28,39 @@ import joblib
 
 warnings.filterwarnings("ignore")
 
+# ── Resolve paths relative to THIS file (works locally AND on Streamlit Cloud) ──
+BASE_DIR  = os.path.dirname(os.path.abspath(__file__))
+ML_DIR    = os.path.join(BASE_DIR, "ml-latest")
+MBTI_PATH = os.path.join(BASE_DIR, "MBTI 500.csv")
+CACHE_DIR = os.path.join(BASE_DIR, "cache")
+
 
 # ============================================================
 # STEP 1 — DATA LOADING
 # ============================================================
 
-def load_data(ml_path: str = "./ml-latest/", mbti_path: str = "./MBTI 500.csv"):
+def load_data(ml_path: str = None, mbti_path: str = None):
     """
     Load all raw CSV files.
+    Paths default to sibling ml-latest/ folder and MBTI 500.csv.
 
     Returns
     -------
     movies, ratings, tags, genome_scores, genome_tags, links, mbti
         All as raw pandas DataFrames.
     """
-    movies        = pd.read_csv(r"C:\Users\Sumana\Desktop\mbti-movie-recommender\ml-latest\movies.csv")
-    ratings       = pd.read_csv(r"C:\Users\Sumana\Desktop\mbti-movie-recommender\ml-latest\ratings.csv").head(50000)
-    tags          = pd.read_csv(r"C:\Users\Sumana\Desktop\mbti-movie-recommender\ml-latest\tags.csv")
-    genome_scores = pd.read_csv(r"C:\Users\Sumana\Desktop\mbti-movie-recommender\ml-latest\genome-scores.csv")
-    genome_tags   = pd.read_csv(r"C:\Users\Sumana\Desktop\mbti-movie-recommender\ml-latest\genome-tags.csv")
-    links         = pd.read_csv(r"C:\Users\Sumana\Desktop\mbti-movie-recommender\ml-latest\links.csv")
-    mbti          = pd.read_csv(r"C:\Users\Sumana\Desktop\mbti-movie-recommender\MBTI 500.csv")
+    if ml_path is None:
+        ml_path = ML_DIR
+    if mbti_path is None:
+        mbti_path = MBTI_PATH
+
+    movies        = pd.read_csv(os.path.join(ml_path, "movies.csv"))
+    ratings       = pd.read_csv(os.path.join(ml_path, "ratings.csv")).head(50000)
+    tags          = pd.read_csv(os.path.join(ml_path, "tags.csv"))
+    genome_scores = pd.read_csv(os.path.join(ml_path, "genome-scores.csv"))
+    genome_tags   = pd.read_csv(os.path.join(ml_path, "genome-tags.csv"))
+    links         = pd.read_csv(os.path.join(ml_path, "links.csv"))
+    mbti          = pd.read_csv(mbti_path)
 
     print(f"  movies        : {len(movies):>9,} rows")
     print(f"  ratings       : {len(ratings):>9,} rows")
@@ -66,7 +75,6 @@ def load_data(ml_path: str = "./ml-latest/", mbti_path: str = "./MBTI 500.csv"):
 # ============================================================
 
 def clean_movies(movies: pd.DataFrame) -> pd.DataFrame:
-    """Extract year, clean title, explode genres."""
     df = movies.copy()
     df["year"]        = df["title"].str.extract(r"\((\d{4})\)$").astype("Int64")
     df["title_clean"] = df["title"].str.replace(r"\s*\(\d{4}\)\s*$", "", regex=True).str.strip()
@@ -77,7 +85,6 @@ def clean_movies(movies: pd.DataFrame) -> pd.DataFrame:
 
 
 def clean_ratings(ratings: pd.DataFrame, min_ratings_per_movie: int = 20) -> pd.DataFrame:
-    """Drop NAs, filter cold-start movies, keep ratings in [0.5, 5]."""
     df = ratings.dropna().copy()
     df = df[(df["rating"] >= 0.5) & (df["rating"] <= 5.0)]
     counts = df.groupby("movieId").size()
@@ -87,7 +94,6 @@ def clean_ratings(ratings: pd.DataFrame, min_ratings_per_movie: int = 20) -> pd.
 
 
 def clean_mbti(mbti: pd.DataFrame) -> pd.DataFrame:
-    """Lowercase, strip URLs, keep only letters + spaces."""
     df = mbti.copy()
     df["type"]  = df["type"].str.strip().str.upper()
     df["posts"] = (
@@ -101,7 +107,6 @@ def clean_mbti(mbti: pd.DataFrame) -> pd.DataFrame:
 
 
 def merge_genome(genome_scores: pd.DataFrame, genome_tags: pd.DataFrame) -> pd.DataFrame:
-    """Join genome scores with human-readable tag names."""
     return genome_scores.merge(genome_tags, on="tagId")
 
 
@@ -116,9 +121,6 @@ def clean_data(movies, ratings, tags, genome_scores, genome_tags, mbti):
 # ============================================================
 # STEP 3 — MBTI PERSONALITY KNOWLEDGE BASE
 # ============================================================
-# These mappings encode research-based genre/tag preferences per
-# MBTI type.  They are used as *priors*; the NLP layer (Step 6)
-# derives data-driven query vectors from actual MBTI post corpora.
 
 MBTI_GENRE_PREFS: dict[str, list[str]] = {
     "INTJ": ["Sci-Fi", "Thriller", "Mystery", "Drama"],
@@ -164,10 +166,6 @@ MBTI_TAG_KEYWORDS: dict[str, list[str]] = {
 # ============================================================
 
 def build_movie_tag_matrix(genome: pd.DataFrame) -> pd.DataFrame:
-    """
-    Pivot genome-scores into a (movies × tags) relevance matrix.
-    Normalise each column to [0, 1].
-    """
     pivot = genome.pivot_table(
         index="movieId", columns="tag", values="relevance", fill_value=0
     )
@@ -181,7 +179,6 @@ def build_movie_tag_matrix(genome: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_genre_matrix(movies: pd.DataFrame) -> pd.DataFrame:
-    """One-hot genre matrix indexed by movieId."""
     return movies.set_index("movieId")["genres"].str.get_dummies("|")
 
 
@@ -191,15 +188,10 @@ def build_combined_feature_matrix(
     tag_weight: float = 0.75,
     genre_weight: float = 0.25,
 ) -> pd.DataFrame:
-    """
-    Concatenate tag and genre features (weighted).
-    Only movies present in both matrices are kept.
-    """
-    common = tag_matrix.index.intersection(genre_matrix.index)
+    common    = tag_matrix.index.intersection(genre_matrix.index)
     tag_sub   = tag_matrix.loc[common] * tag_weight
     genre_sub = genre_matrix.loc[common] * genre_weight
-    # Align columns: tags and genres are disjoint, so simple concat works
-    combined = pd.concat([tag_sub, genre_sub], axis=1)
+    combined  = pd.concat([tag_sub, genre_sub], axis=1)
     return combined
 
 
@@ -211,61 +203,44 @@ def build_user_movie_matrix(
     ratings: pd.DataFrame,
     max_rows: int = 300_000,
     min_ratings_per_user: int = 20,
-    max_movies: int = 3000
+    max_movies: int = 3000,
 ) -> pd.DataFrame:
-    """
-    Build sparse user × movie matrix safely.
-    Limits users and movies to prevent memory errors.
-    """
-
-    # keep active users
-    user_counts = ratings.groupby("userId").size()
+    user_counts  = ratings.groupby("userId").size()
     active_users = user_counts[user_counts >= min_ratings_per_user].index
     df = ratings[ratings["userId"].isin(active_users)].copy()
 
-    # sample rows
     if len(df) > max_rows:
         df = df.sample(max_rows, random_state=42)
 
-    # keep most-rated movies only
     movie_counts = df.groupby("movieId").size().sort_values(ascending=False)
-    top_movies = movie_counts.head(max_movies).index
+    top_movies   = movie_counts.head(max_movies).index
     df = df[df["movieId"].isin(top_movies)]
 
-    print("  Users:", df["userId"].nunique())
-    print("  Movies:", df["movieId"].nunique())
-    print("  Ratings:", len(df))
+    print(f"  Users: {df['userId'].nunique()}  Movies: {df['movieId'].nunique()}  Ratings: {len(df)}")
 
-    # pivot safely
     pivot = df.pivot_table(
-        index="userId",
-        columns="movieId",
-        values="rating",
-        fill_value=0
+        index="userId", columns="movieId", values="rating", fill_value=0
     )
-
     return pivot
 
 
 def train_svd(
     user_movie_matrix: pd.DataFrame,
     n_components: int = 50,
-    model_path: str = "svd_model.joblib",
+    model_path: str = None,
 ) -> tuple:
-    """
-    Fit TruncatedSVD on the user-movie matrix.
-    Returns (svd_model, user_factors, movie_factors, movie_ids).
-    Saves the model to disk.
-    """
-    svd = TruncatedSVD(n_components=n_components, random_state=42)
-    user_factors  = svd.fit_transform(user_movie_matrix)             # (n_users, k)
-    movie_factors = svd.components_.T                                # (n_movies, k)
+    if model_path is None:
+        model_path = os.path.join(CACHE_DIR, "svd_model.joblib")
+
+    svd           = TruncatedSVD(n_components=n_components, random_state=42)
+    user_factors  = svd.fit_transform(user_movie_matrix)
+    movie_factors = svd.components_.T
     movie_ids     = list(user_movie_matrix.columns)
 
+    os.makedirs(os.path.dirname(model_path), exist_ok=True)
     joblib.dump({"svd": svd, "movie_ids": movie_ids,
                  "movie_factors": movie_factors}, model_path)
-    print(f"  SVD model saved → {model_path}")
-    print(f"  Explained variance ratio sum: {svd.explained_variance_ratio_.sum():.3f}")
+    print(f"  SVD saved → {model_path}  |  Variance explained: {svd.explained_variance_ratio_.sum():.3f}")
     return svd, user_factors, movie_factors, movie_ids
 
 
@@ -273,11 +248,7 @@ def train_svd(
 # STEP 6 — MBTI QUERY VECTOR
 # ============================================================
 
-def build_mbti_tfidf_profiles(mbti: pd.DataFrame) -> pd.DataFrame:
-    """
-    Aggregate all posts per MBTI type and compute a TF-IDF matrix.
-    Returns a DataFrame (16 rows × vocab_size cols), indexed by type.
-    """
+def build_mbti_tfidf_profiles(mbti: pd.DataFrame) -> tuple:
     grouped = mbti.groupby("type")["posts"].apply(" ".join).reset_index()
     tfidf   = TfidfVectorizer(max_features=8000, stop_words="english", ngram_range=(1, 2))
     mat     = tfidf.fit_transform(grouped["posts"])
@@ -291,23 +262,11 @@ def build_mbti_tfidf_profiles(mbti: pd.DataFrame) -> pd.DataFrame:
 
 def build_mbti_query_vector(
     mbti_type: str,
-    feature_columns: list[str],
-    tfidf_profile: pd.Series | None = None,
+    feature_columns: list,
+    tfidf_profile=None,
     boost_genre_weight: float = 0.5,
     boost_tag_weight: float = 1.0,
 ) -> np.ndarray:
-    """
-    Construct a query vector aligned with `feature_columns`
-    (the combined movie feature matrix columns).
-
-    Strategy
-    --------
-    1. Score each feature column using MBTI_TAG_KEYWORDS (keyword match).
-    2. Score genre columns using MBTI_GENRE_PREFS.
-    3. If a TF-IDF MBTI profile is available, add NLP-derived scores
-       for tag columns that appear in the vocab.
-    4. L2-normalise.
-    """
     mbti_type = mbti_type.upper()
     vec       = np.zeros(len(feature_columns))
     col_lower = [c.lower() for c in feature_columns]
@@ -316,23 +275,18 @@ def build_mbti_query_vector(
     genre_prf = MBTI_GENRE_PREFS.get(mbti_type, [])
 
     for i, col in enumerate(col_lower):
-        # Tag keyword hits
         for kw in tag_kws:
             if kw in col:
                 vec[i] += boost_tag_weight
-
-        # Genre column hits
         for g in genre_prf:
-            if g.lower() == col:          # exact genre column match
+            if g.lower() == col:
                 vec[i] += boost_genre_weight
 
-    # NLP-derived boost (optional, from TF-IDF profile)
     if tfidf_profile is not None:
         for i, col in enumerate(feature_columns):
-            # Only apply to tag-like columns (not genre one-hots)
-            words = col.lower().split()
+            words     = col.lower().split()
             nlp_boost = sum(tfidf_profile.get(w, 0) for w in words)
-            vec[i] += nlp_boost * 0.3
+            vec[i]   += nlp_boost * 0.3
 
     norm = np.linalg.norm(vec)
     if norm > 0:
@@ -345,7 +299,6 @@ def build_mbti_query_vector(
 # ============================================================
 
 def _avg_ratings(ratings: pd.DataFrame) -> pd.DataFrame:
-    """Compute per-movie mean rating and rating count."""
     agg = ratings.groupby("movieId")["rating"].agg(["mean", "count"]).reset_index()
     agg.columns = ["movieId", "avg_rating", "n_ratings"]
     return agg
@@ -356,7 +309,7 @@ def recommend(
     feature_matrix: pd.DataFrame,
     movies: pd.DataFrame,
     ratings: pd.DataFrame,
-    tfidf_profiles: pd.DataFrame | None = None,
+    tfidf_profiles=None,
     top_n: int = 10,
     min_avg_rating: float = 3.0,
     min_n_ratings: int = 50,
@@ -364,33 +317,9 @@ def recommend(
     rating_weight: float = 0.35,
     popularity_weight: float = 0.10,
 ) -> pd.DataFrame:
-    """
-    Hybrid recommendation:
-        final_score = content_weight × cosine_sim
-                    + rating_weight  × normalised_avg_rating
-                    + popularity_weight × log_normalised_n_ratings
-
-    Parameters
-    ----------
-    mbti_type       : one of the 16 MBTI types (case-insensitive)
-    feature_matrix  : combined tag+genre matrix (movieId × features)
-    movies          : cleaned movies DataFrame
-    ratings         : cleaned ratings DataFrame
-    tfidf_profiles  : optional (16 × vocab) DataFrame from build_mbti_tfidf_profiles
-    top_n           : how many recommendations to return
-    min_avg_rating  : exclude movies below this average rating
-    min_n_ratings   : exclude movies with fewer ratings (quality filter)
-    *_weight        : hybrid scoring weights (must sum to 1)
-
-    Returns
-    -------
-    DataFrame with columns: movieId, title_clean, year, genres,
-                             avg_rating, n_ratings, final_score
-    """
     mbti_type = mbti_type.upper()
     assert mbti_type in MBTI_GENRE_PREFS, f"Unknown MBTI type: {mbti_type}"
 
-    # --- Build query vector ---
     profile = tfidf_profiles.loc[mbti_type] if tfidf_profiles is not None else None
     query   = build_mbti_query_vector(
         mbti_type,
@@ -398,31 +327,26 @@ def recommend(
         tfidf_profile=profile,
     ).reshape(1, -1)
 
-    # --- Cosine similarity ---
-    sims = cosine_similarity(query, feature_matrix.values)[0]
+    sims   = cosine_similarity(query, feature_matrix.values)[0]
     result = pd.DataFrame({"movieId": feature_matrix.index, "content_sim": sims})
 
-    # --- Merge movie metadata ---
     meta_cols = ["movieId", "title_clean", "year", "genres", "genres_list"]
     result = result.merge(movies[meta_cols], on="movieId", how="left")
 
-    # --- Genre affinity boost ---
     prefs = set(g.lower() for g in MBTI_GENRE_PREFS[mbti_type])
     result["genre_boost"] = result["genres_list"].apply(
         lambda lst: 1.15 if any(g.lower() in prefs for g in lst) else 1.0
     )
     result["content_sim"] = result["content_sim"] * result["genre_boost"]
 
-    # --- Merge ratings ---
-    avg = _avg_ratings(ratings)
+    avg    = _avg_ratings(ratings)
     result = result.merge(avg, on="movieId", how="left")
-    result["avg_rating"]  = result["avg_rating"].fillna(0)
-    result["n_ratings"]   = result["n_ratings"].fillna(0)
+    result["avg_rating"] = result["avg_rating"].fillna(0)
+    result["n_ratings"]  = result["n_ratings"].fillna(0)
 
-    # --- Quality filter ---
     result = result[
-        (result["avg_rating"]  >= min_avg_rating) &
-        (result["n_ratings"]   >= min_n_ratings)
+        (result["avg_rating"] >= min_avg_rating) &
+        (result["n_ratings"]  >= min_n_ratings)
     ].copy()
 
     if result.empty:
@@ -433,16 +357,13 @@ def recommend(
         result["avg_rating"] = result["avg_rating"].fillna(0)
         result["n_ratings"]  = result["n_ratings"].fillna(0)
 
-    # --- Normalise signals ---
     max_sim     = result["content_sim"].max() or 1
-    max_rating  = 5.0
     max_log_pop = np.log1p(result["n_ratings"].max() or 1)
 
-    result["norm_content"]  = result["content_sim"]  / max_sim
-    result["norm_rating"]   = result["avg_rating"]   / max_rating
-    result["norm_pop"]      = np.log1p(result["n_ratings"]) / max_log_pop
+    result["norm_content"] = result["content_sim"]  / max_sim
+    result["norm_rating"]  = result["avg_rating"]   / 5.0
+    result["norm_pop"]     = np.log1p(result["n_ratings"]) / max_log_pop
 
-    # --- Hybrid score ---
     result["final_score"] = (
         content_weight    * result["norm_content"] +
         rating_weight     * result["norm_rating"]  +
@@ -463,21 +384,10 @@ def recommend(
 # ============================================================
 
 def evaluate_coverage(feature_matrix: pd.DataFrame, movies: pd.DataFrame) -> float:
-    """% of the full catalogue that can be recommended."""
     return len(set(feature_matrix.index) & set(movies["movieId"])) / len(movies) * 100
 
 
-def evaluate_diversity(
-    feature_matrix: pd.DataFrame,
-    movies: pd.DataFrame,
-    ratings: pd.DataFrame,
-    tfidf_profiles: pd.DataFrame | None = None,
-    top_n: int = 10,
-) -> dict:
-    """
-    Per-MBTI type: count unique genres in the top-N recommendations.
-    Returns a dict {mbti_type: n_unique_genres}.
-    """
+def evaluate_diversity(feature_matrix, movies, ratings, tfidf_profiles=None, top_n=10):
     results = {}
     for mtype in MBTI_GENRE_PREFS:
         recs = recommend(
@@ -486,22 +396,14 @@ def evaluate_diversity(
             min_avg_rating=2.5, min_n_ratings=20,
         )
         if not recs.empty:
-            all_genres = "|".join(recs["genres"].dropna())
+            all_genres    = "|".join(recs["genres"].dropna())
             results[mtype] = len(set(all_genres.split("|")))
         else:
             results[mtype] = 0
     return results
 
 
-def evaluate_rmse_svd(
-    ratings: pd.DataFrame,
-    n_components: int = 50,
-    sample: int = 200_000,
-) -> float:
-    """
-    Rough RMSE estimate for the SVD collaborative filter.
-    Trains on 80 % and evaluates on 20 %.
-    """
+def evaluate_rmse_svd(ratings, n_components=50, sample=200_000):
     df = ratings.sample(min(sample, len(ratings)), random_state=42)
     train, test = train_test_split(df, test_size=0.2, random_state=42)
 
@@ -510,7 +412,7 @@ def evaluate_rmse_svd(
     )
     svd = TruncatedSVD(n_components=n_components, random_state=42)
     U   = svd.fit_transform(pivot)
-    V   = svd.components_           # (k, n_movies)
+    V   = svd.components_
 
     user_idx  = {u: i for i, u in enumerate(pivot.index)}
     movie_idx = {m: i for i, m in enumerate(pivot.columns)}
@@ -524,17 +426,10 @@ def evaluate_rmse_svd(
             preds.append(np.clip(pred, 0.5, 5.0))
             actuals.append(row["rating"])
 
-    rmse = np.sqrt(mean_squared_error(actuals, preds)) if preds else float("nan")
-    return rmse
+    return np.sqrt(mean_squared_error(actuals, preds)) if preds else float("nan")
 
 
-def run_evaluation(
-    feature_matrix: pd.DataFrame,
-    movies: pd.DataFrame,
-    ratings: pd.DataFrame,
-    tfidf_profiles: pd.DataFrame | None = None,
-):
-    """Print a full evaluation report."""
+def run_evaluation(feature_matrix, movies, ratings, tfidf_profiles=None):
     print("\n" + "=" * 50)
     print("EVALUATION REPORT")
     print("=" * 50)
@@ -546,14 +441,13 @@ def run_evaluation(
     avg_div   = np.mean(list(diversity.values()))
     print(f"Avg genre diversity    : {avg_div:.1f} unique genres per MBTI")
 
-    print("Computing SVD RMSE (sample) …", end=" ", flush=True)
+    print("Computing SVD RMSE …", end=" ", flush=True)
     rmse = evaluate_rmse_svd(ratings)
     print(f"{rmse:.4f}")
 
     print("\nPer-type genre diversity:")
     for mtype, n in sorted(diversity.items()):
-        bar = "█" * n
-        print(f"  {mtype:6s}  {bar}  ({n})")
+        print(f"  {mtype:6s}  {'█' * n}  ({n})")
 
     return {"coverage": cov, "avg_diversity": avg_div, "svd_rmse": rmse}
 
@@ -562,26 +456,15 @@ def run_evaluation(
 # STEP 9 — DEMO / MAIN RUNNER
 # ============================================================
 
-def demo_recommendations(
-    feature_matrix: pd.DataFrame,
-    movies: pd.DataFrame,
-    ratings: pd.DataFrame,
-    tfidf_profiles: pd.DataFrame | None = None,
-    types_to_demo: list[str] | None = None,
-    top_n: int = 5,
-):
+def demo_recommendations(feature_matrix, movies, ratings, tfidf_profiles=None,
+                          types_to_demo=None, top_n=5):
     if types_to_demo is None:
         types_to_demo = ["INTJ", "ENFP", "ISTP", "ESFJ"]
-
     for mtype in types_to_demo:
-        recs = recommend(
-            mtype, feature_matrix, movies, ratings,
-            tfidf_profiles=tfidf_profiles, top_n=top_n,
-        )
-        print(f"\n{'─'*55}")
-        print(f"  Top {top_n} movies for  {mtype}")
-        genres_pref = ", ".join(MBTI_GENRE_PREFS[mtype])
-        print(f"  Genre prefs: {genres_pref}")
+        recs = recommend(mtype, feature_matrix, movies, ratings,
+                         tfidf_profiles=tfidf_profiles, top_n=top_n)
+        print(f"\n{'─'*55}\n  Top {top_n} movies for {mtype}")
+        print(f"  Genre prefs: {', '.join(MBTI_GENRE_PREFS[mtype])}")
         print(f"{'─'*55}")
         for rank, (_, row) in enumerate(recs.iterrows(), 1):
             title  = str(row["title_clean"])[:36].ljust(37)
@@ -596,63 +479,43 @@ def main():
     print("  MBTI Movie Recommendation System — Pipeline Run")
     print("=" * 55)
 
-    # ── 1. Load ───────────────────────────────────────────────
     print("\n[1/8] Loading data …")
     movies, ratings, tags, genome_scores, genome_tags, links, mbti = load_data()
 
-    # ── 2. Clean ──────────────────────────────────────────────
     print("\n[2/8] Cleaning data …")
     movies, ratings, genome, mbti = clean_data(
         movies, ratings, tags, genome_scores, genome_tags, mbti
     )
     print(f"  Clean movies : {len(movies):,}  |  Clean ratings : {len(ratings):,}")
 
-    # ── 3. Feature matrices ───────────────────────────────────
     print("\n[3/8] Building movie feature matrices …")
     tag_matrix   = build_movie_tag_matrix(genome)
     genre_matrix = build_genre_matrix(movies)
     feat_matrix  = build_combined_feature_matrix(tag_matrix, genre_matrix)
     print(f"  Combined feature matrix : {feat_matrix.shape}")
 
-    # ── 4. SVD collaborative filter ───────────────────────────
     print("\n[4/8] Training SVD collaborative filter …")
     um_matrix = build_user_movie_matrix(ratings)
     svd, U, V, mids = train_svd(um_matrix)
 
-    # ── 5. MBTI TF-IDF profiles ───────────────────────────────
-    print("\n[5/8] Computing MBTI TF-IDF profiles from posts …")
+    print("\n[5/8] Computing MBTI TF-IDF profiles …")
     tfidf_profiles, tfidf_model = build_mbti_tfidf_profiles(mbti)
-    print(f"  Vocabulary size : {len(tfidf_model.get_feature_names_out()):,}")
-    print(f"  MBTI types seen : {sorted(tfidf_profiles.index.tolist())}")
+    print(f"  Vocabulary : {len(tfidf_model.get_feature_names_out()):,}  |  Types : {sorted(tfidf_profiles.index.tolist())}")
 
-    # ── 6. Demo recommendations ───────────────────────────────
     print("\n[6/8] Demo recommendations …")
-    demo_recommendations(
-        feat_matrix, movies, ratings,
-        tfidf_profiles=tfidf_profiles,
-        types_to_demo=["INTJ", "ENFP", "ISTP", "ESFJ"],
-    )
+    demo_recommendations(feat_matrix, movies, ratings, tfidf_profiles=tfidf_profiles)
 
-    # ── 7. Evaluation ─────────────────────────────────────────
     print("\n[7/8] Running evaluation …")
-    metrics = run_evaluation(feat_matrix, movies, ratings, tfidf_profiles)
+    run_evaluation(feat_matrix, movies, ratings, tfidf_profiles)
 
-    # ── 8. Save artefacts for the web app ─────────────────────
     print("\n[8/8] Saving artefacts …")
-    feat_matrix.to_parquet("feature_matrix.parquet")
-    tfidf_profiles.to_parquet("tfidf_profiles.parquet")
-    movies.to_parquet("movies_clean.parquet")
-    print("  Saved: feature_matrix.parquet, tfidf_profiles.parquet, movies_clean.parquet")
-    print("  Run the web app with:  streamlit run app.py")
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    feat_matrix.to_parquet(os.path.join(CACHE_DIR, "feature_matrix.parquet"))
+    tfidf_profiles.to_parquet(os.path.join(CACHE_DIR, "tfidf_profiles.parquet"))
+    movies.to_parquet(os.path.join(CACHE_DIR, "movies_clean.parquet"))
+    print(f"  Saved to {CACHE_DIR}/")
     print("\n✅  Pipeline complete.\n")
 
 
 if __name__ == "__main__":
     main()
-
-
-# In[ ]:
-
-
-
-
