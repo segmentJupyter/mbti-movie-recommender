@@ -1,0 +1,28 @@
+# Ignore cache files
+cache/
+
+# Ignore large MovieLens files
+ml-latest/genome-scores.csv
+ml-latest/genome-tags.csv
+ml-latest/links.csv
+
+# Ignore model files
+*.parquet
+*.joblib
+*.pkl
+
+# Ignore system files
+.DS_Store
+Thumbs.db
+
+# Ignore Python cache
+__pycache__/
+*.pyc
+
+# Ignore virtual environments
+venv/
+env/
+
+ml-latest/ratings.csv
+
+MBTI 500.csv
